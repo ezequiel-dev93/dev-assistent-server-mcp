@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import List, Optional
@@ -19,6 +20,21 @@ from ..core.services.drift import evaluate_adr_drift
 from ..core.services.redaction import redact
 from .markdown_presenter import render_adr_drift_report, render_adr_list
 from .workspace_guard import WorkspaceGuard
+
+
+@dataclass(frozen=True)
+class AdrDecisionInput:
+    """Parameter Object for creating a new versioned MADR Architecture Decision Record."""
+
+    project_name_or_path: str
+    title: str
+    context: str
+    decision: str
+    consequences: str = ""
+    status: str = "accepted"
+    supersedes: Optional[int] = None
+    enforced_by: Optional[str] = None
+    tags: Optional[str] = None
 
 
 class AdrTools:
@@ -44,43 +60,32 @@ class AdrTools:
             raise FileNotFoundError(f"'{project_name_or_path}' is not a valid project directory.")
         return target
 
-    def record_decision(
-        self,
-        project_name_or_path: str,
-        title: str,
-        context: str,
-        decision: str,
-        consequences: str = "",
-        status: str = "accepted",
-        supersedes: Optional[int] = None,
-        enforced_by: Optional[str] = None,
-        tags: Optional[str] = None,
-    ) -> str:
+    def record_decision(self, req: AdrDecisionInput) -> str:
         try:
-            proj_root = self._resolve_project(project_name_or_path)
+            proj_root = self._resolve_project(req.project_name_or_path)
             existing = self.adr_repo.list_adrs(proj_root)
             next_num = (max((a.number for a in existing), default=0)) + 1
 
             try:
-                status_enum = AdrStatus(status.lower().strip())
+                status_enum = AdrStatus(req.status.lower().strip())
             except ValueError:
                 status_enum = AdrStatus.PROPOSED
 
             enforced_list = (
-                [r.strip() for r in enforced_by.split(",") if r.strip()]
-                if enforced_by
+                [r.strip() for r in req.enforced_by.split(",") if r.strip()]
+                if req.enforced_by
                 else []
             )
             tag_list = (
-                [t.strip() for t in tags.split(",") if t.strip()]
-                if tags
+                [t.strip() for t in req.tags.split(",") if t.strip()]
+                if req.tags
                 else []
             )
 
-            clean_title, _ = redact(title.strip())
-            clean_ctx, _ = redact(context.strip())
-            clean_dec, _ = redact(decision.strip())
-            clean_cons, _ = redact(consequences.strip())
+            clean_title, _ = redact(req.title.strip())
+            clean_ctx, _ = redact(req.context.strip())
+            clean_dec, _ = redact(req.decision.strip())
+            clean_cons, _ = redact(req.consequences.strip())
 
             new_adr = AdrEntry(
                 number=next_num,
@@ -90,15 +95,15 @@ class AdrTools:
                 context=clean_ctx,
                 decision=clean_dec,
                 consequences=clean_cons,
-                supersedes=supersedes,
+                supersedes=req.supersedes,
                 enforced_by=enforced_list,
                 tags=tag_list,
             )
 
             saved = self.adr_repo.save_adr(proj_root, new_adr)
 
-            if supersedes is not None:
-                old_adr = self.adr_repo.get_adr(proj_root, supersedes)
+            if req.supersedes is not None:
+                old_adr = self.adr_repo.get_adr(proj_root, req.supersedes)
                 if old_adr is not None:
                     old_adr.status = AdrStatus.SUPERSEDED
                     old_adr.superseded_by = saved.number

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -24,18 +25,25 @@ from src.core.models import (
 )
 from src.core.ports import IHttpProbe, IRuntimeQaRunner
 from src.core.services.api_qa_evaluator import resolve_json_path, validate_probe_url
-from src.core.services.env_docker_auditor import audit_project_env_and_docker
+from src.core.services.env_docker_auditor import (
+    EnvDockerSnapshot,
+    audit_project_env_and_docker,
+)
 from src.core.services.runtime_qa_parser import (
+    TestRunRawOutput,
     attach_sanitized_logs,
     parse_docker_compose_ps_json,
     parse_test_runner_output,
     validate_test_filter_args,
 )
 from src.infrastructure.http.httpx_probe import HttpxClientProbe
-from src.infrastructure.runtime.process_qa_runner import ProcessRuntimeQaRunner
+from src.infrastructure.runtime.process_qa_runner import (
+    ProcessRuntimeQaRunner,
+    _build_isolated_test_env,
+)
 from src.server import build_container, build_server
 from src.settings import Settings
-from src.tools.qa_tools import QaTools
+from src.tools.qa_tools import ApiSuiteInput, EndpointTestInput, QaTools
 from src.tools.workspace_guard import WorkspaceGuard
 
 
@@ -179,11 +187,13 @@ class TestApiQaDomainAndSecurity(unittest.TestCase):
         qa = QaTools(http_probe=probe, env={"CLIENT_X_TOKEN": secret_token})
 
         rendered = qa.test_endpoint(
-            url="https://staging.clientx.com/debug",
-            expected_status=200,
-            expected_json_keys="echo_auth,leaked_openai",
-            max_response_time_ms=100.0,
-            auth_env_var="CLIENT_X_TOKEN",
+            EndpointTestInput(
+                url="https://staging.clientx.com/debug",
+                expected_status=200,
+                expected_json_keys="echo_auth,leaked_openai",
+                max_response_time_ms=100.0,
+                auth_env_var="CLIENT_X_TOKEN",
+            )
         )
 
         # Header was sent to real transport...
@@ -204,18 +214,22 @@ class TestApiQaDomainAndSecurity(unittest.TestCase):
         qa = QaTools(http_probe=probe, env={"TENANT_KEY": "raw_key_value_123"})
 
         res = qa.run_endpoint_test(
-            url="https://api.client.com/items",
-            auth_env_var="TENANT_KEY",
-            auth_header="X-API-Key",
-            auth_scheme="raw",
+            EndpointTestInput(
+                url="https://api.client.com/items",
+                auth_env_var="TENANT_KEY",
+                auth_header="X-API-Key",
+                auth_scheme="raw",
+            )
         )
         self.assertTrue(res.passed)
         self.assertEqual(probe.calls[0][1]["X-API-Key"], "raw_key_value_123")
 
         with self.assertRaises(ConfigError):
             qa.run_endpoint_test(
-                url="https://api.client.com/items",
-                auth_env_var="MISSING_ENV_VAR",
+                EndpointTestInput(
+                    url="https://api.client.com/items",
+                    auth_env_var="MISSING_ENV_VAR",
+                )
             )
 
     def test_failed_assertions_and_suite_batch_execution(self):
@@ -252,31 +266,33 @@ class TestApiQaDomainAndSecurity(unittest.TestCase):
         qa = QaTools(http_probe=probe, env={"STAGE_JWT": "jwt_secret_val_999"})
 
         suite_report = qa.run_suite(
-            base_url="http://localhost:8000",
-            suite_name="Client Billing Smoke",
-            auth_env_var="STAGE_JWT",
-            endpoints=[
-                {
-                    "name": "Public Health",
-                    "path": "/health",
-                    "skip_auth": True,
-                    "expected_status": 200,
-                    "expected_json_keys": ["status"],
-                },
-                {
-                    "name": "List Orders",
-                    "path": "/orders",
-                    "expected_status": 200,
-                    "expected_json_keys": ["orders.0.id"],
-                },
-                {
-                    "name": "Broken Checkout",
-                    "path": "/checkout",
-                    "method": "POST",
-                    "expected_status": 201,
-                    "max_response_time_ms": 100.0,
-                },
-            ],
+            ApiSuiteInput(
+                base_url="http://localhost:8000",
+                suite_name="Client Billing Smoke",
+                auth_env_var="STAGE_JWT",
+                endpoints=[
+                    {
+                        "name": "Public Health",
+                        "path": "/health",
+                        "skip_auth": True,
+                        "expected_status": 200,
+                        "expected_json_keys": ["status"],
+                    },
+                    {
+                        "name": "List Orders",
+                        "path": "/orders",
+                        "expected_status": 200,
+                        "expected_json_keys": ["orders.0.id"],
+                    },
+                    {
+                        "name": "Broken Checkout",
+                        "path": "/checkout",
+                        "method": "POST",
+                        "expected_status": 201,
+                        "max_response_time_ms": 100.0,
+                    },
+                ],
+            )
         )
 
         self.assertEqual(suite_report.total, 3)
@@ -288,13 +304,15 @@ class TestApiQaDomainAndSecurity(unittest.TestCase):
         self.assertIn("Authorization", probe.calls[1][1])
 
         md = qa.test_endpoint_suite(
-            base_url="http://localhost:8000",
-            suite_name="Client Billing Smoke",
-            auth_env_var="STAGE_JWT",
-            endpoints=[
-                {"name": "Public Health", "path": "/health", "skip_auth": True},
-                {"name": "Broken Checkout", "path": "/checkout", "expected_status": 201},
-            ],
+            ApiSuiteInput(
+                base_url="http://localhost:8000",
+                suite_name="Client Billing Smoke",
+                auth_env_var="STAGE_JWT",
+                endpoints=[
+                    {"name": "Public Health", "path": "/health", "skip_auth": True},
+                    {"name": "Broken Checkout", "path": "/checkout", "expected_status": 201},
+                ],
+            )
         )
         self.assertIn("FALLOS DETECTADOS", md)
         self.assertIn("Diagnóstico de Endpoints Fallidos", md)
@@ -402,41 +420,43 @@ class TestEnvAndDockerStaticQa(unittest.TestCase):
         leaked_example_key = "sk-proj-1234567890abcdefghijklmnop"
 
         report = audit_project_env_and_docker(
-            project_name="demo_app",
-            project_path="/tmp/demo_app",
-            env_content=(
-                f"DB_PASSWORD={secret_db_pass}\n"
-                "STRIPE_KEY=your_api_key_here\n"
-                "EMPTY_VAR=\n"
-                "EXTRA_LOCAL_FLAG=true\n"
-            ),
-            env_example_content=(
-                "DB_PASSWORD=placeholder\n"
-                "STRIPE_KEY=your_api_key_here\n"
-                "MISSING_IN_ENV=required_val\n"
-                f"OPENAI_API_KEY={leaked_example_key}\n"
-            ),
-            compose_files={
-                "docker-compose.yml": (
-                    "services:\n"
-                    "  api:\n"
-                    "    environment:\n"
-                    "      DB_PASSWORD: ${DB_PASSWORD}\n"
-                    "      REDIS_URL: ${REDIS_URL}\n"
-                    "      PORT: ${PORT:-8000}\n"
-                    "      JWT_SECRET: hardcoded_super_secret_123\n"
-                )
-            },
-            dockerfiles={
-                "Dockerfile": (
-                    "FROM python:latest\n"
-                    "WORKDIR /app\n"
-                    "COPY .env /app/.env\n"
-                    "COPY . .\n"
-                    "CMD [\"python\", \"main.py\"]\n"
-                )
-            },
-            dockerignore_content="node_modules\n.git\n",
+            EnvDockerSnapshot(
+                project_name="demo_app",
+                project_path="/tmp/demo_app",
+                env_content=(
+                    f"DB_PASSWORD={secret_db_pass}\n"
+                    "STRIPE_KEY=your_api_key_here\n"
+                    "EMPTY_VAR=\n"
+                    "EXTRA_LOCAL_FLAG=true\n"
+                ),
+                env_example_content=(
+                    "DB_PASSWORD=placeholder\n"
+                    "STRIPE_KEY=your_api_key_here\n"
+                    "MISSING_IN_ENV=required_val\n"
+                    f"OPENAI_API_KEY={leaked_example_key}\n"
+                ),
+                compose_files={
+                    "docker-compose.yml": (
+                        "services:\n"
+                        "  api:\n"
+                        "    environment:\n"
+                        "      DB_PASSWORD: ${DB_PASSWORD}\n"
+                        "      REDIS_URL: ${REDIS_URL}\n"
+                        "      PORT: ${PORT:-8000}\n"
+                        "      JWT_SECRET: hardcoded_super_secret_123\n"
+                    )
+                },
+                dockerfiles={
+                    "Dockerfile": (
+                        "FROM python:latest\n"
+                        "WORKDIR /app\n"
+                        "COPY .env /app/.env\n"
+                        "COPY . .\n"
+                        "CMD [\"python\", \"main.py\"]\n"
+                    )
+                },
+                dockerignore_content="node_modules\n.git\n",
+            )
         )
 
         self.assertFalse(report.is_compliant)
@@ -613,13 +633,15 @@ class TestRuntimeQaAndDockerDiagnostics(unittest.TestCase):
     def test_parse_test_runner_output_pytest_and_unittest(self):
         pytest_out = "======= 4 passed, 2 failed, 1 skipped, 1 error in 1.25s ======="
         rep_pt = parse_test_runner_output(
-            project_name="proj",
-            project_path="/tmp/proj",
-            runner_used="pytest",
-            command_summary="pytest -v",
-            exit_code=1,
-            raw_output=pytest_out,
-            duration_ms=1250.0,
+            TestRunRawOutput(
+                project_name="proj",
+                project_path="/tmp/proj",
+                runner_used="pytest",
+                command_summary="pytest -v",
+                exit_code=1,
+                raw_output=pytest_out,
+                duration_ms=1250.0,
+            )
         )
         self.assertFalse(rep_pt.passed)
         self.assertEqual(rep_pt.passed_count, 4)
@@ -629,13 +651,15 @@ class TestRuntimeQaAndDockerDiagnostics(unittest.TestCase):
 
         unittest_out = "Ran 12 tests in 0.350s\nFAILED (failures=1, skipped=2)"
         rep_ut = parse_test_runner_output(
-            project_name="proj",
-            project_path="/tmp/proj",
-            runner_used="unittest",
-            command_summary="unittest discover",
-            exit_code=1,
-            raw_output=unittest_out,
-            duration_ms=350.0,
+            TestRunRawOutput(
+                project_name="proj",
+                project_path="/tmp/proj",
+                runner_used="unittest",
+                command_summary="unittest discover",
+                exit_code=1,
+                raw_output=unittest_out,
+                duration_ms=350.0,
+            )
         )
         self.assertFalse(rep_ut.passed)
         self.assertEqual(rep_ut.failed_count, 1)
@@ -681,6 +705,69 @@ class TestRuntimeQaAndDockerDiagnostics(unittest.TestCase):
         # Docker in repo with no compose file -> returns error and exit code 1
         exit_code_docker = cli_main(["qa", "docker", str(self.proj)])
         self.assertEqual(exit_code_docker, 1)
+
+    def test_build_isolated_test_env_strips_mcp_pythonpath_and_prepends_project(self):
+        extra_lib = (Path(self.tmp.name) / "shared_lib").resolve()
+        extra_lib.mkdir(parents=True, exist_ok=True)
+        mcp_sub = (REPO_ROOT / "src").resolve()
+
+        poisoned_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": os.pathsep.join(
+                [str(REPO_ROOT), str(mcp_sub), ".", str(extra_lib)]
+            ),
+            "PYTHONHOME": "/some/bad/home",
+        }
+        isolated = _build_isolated_test_env(
+            project_dir=self.proj,
+            py_bin=Path(sys.executable),
+            base_env=poisoned_env,
+            mcp_root=REPO_ROOT,
+        )
+
+        entries = isolated["PYTHONPATH"].split(os.pathsep)
+        self.assertEqual(Path(entries[0]).resolve(), self.proj.resolve())
+        self.assertIn(str(extra_lib), entries)
+        self.assertNotIn(str(REPO_ROOT.resolve()), entries)
+        self.assertNotIn(str(mcp_sub), entries)
+        self.assertNotIn(".", entries)
+        self.assertNotIn("PYTHONHOME", isolated)
+
+    def test_run_test_suite_isolates_src_package_from_poisoned_mcp_pythonpath(self):
+        # Create an external project with its own `src.core.models` mirroring the real bug
+        (self.proj / "src" / "core").mkdir(parents=True, exist_ok=True)
+        (self.proj / "src" / "__init__.py").write_text("", encoding="utf-8")
+        (self.proj / "src" / "core" / "__init__.py").write_text("", encoding="utf-8")
+        (self.proj / "src" / "core" / "models.py").write_text(
+            "from enum import Enum\n\n"
+            "class AgentStopReason(str, Enum):\n"
+            "    COMPLETED = 'completed'\n",
+            encoding="utf-8",
+        )
+        tests_dir = self.proj / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        (tests_dir / "test_isolation.py").write_text(
+            "import unittest\n"
+            "from src.core.models import AgentStopReason\n\n"
+            "class IsolationTest(unittest.TestCase):\n"
+            "    def test_imports_target_project_models(self):\n"
+            "        self.assertEqual(AgentStopReason.COMPLETED.value, 'completed')\n",
+            encoding="utf-8",
+        )
+
+        prev_pythonpath = os.environ.get("PYTHONPATH")
+        os.environ["PYTHONPATH"] = str(REPO_ROOT)
+        try:
+            real_runner = ProcessRuntimeQaRunner()
+            report = real_runner.run_test_suite(self.proj)
+        finally:
+            if prev_pythonpath is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = prev_pythonpath
+
+        self.assertTrue(report.passed, msg=f"Expected isolated run to pass:\n{report.output_excerpt}")
+        self.assertGreaterEqual(report.passed_count, 1)
 
 
 if __name__ == "__main__":

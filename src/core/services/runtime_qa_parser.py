@@ -1,5 +1,6 @@
 import json
 import re
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..errors import ConfigError
@@ -150,24 +151,31 @@ def attach_sanitized_logs(
     return service
 
 
+@dataclass(frozen=True)
+class TestRunRawOutput:
+    """Parameter Object capturing raw subprocess output from a test runner."""
+
+    project_name: str
+    project_path: str
+    runner_used: str
+    command_summary: str
+    exit_code: int
+    raw_output: str
+    duration_ms: float
+
+
 def parse_test_runner_output(
-    project_name: str,
-    project_path: str,
-    runner_used: str,
-    command_summary: str,
-    exit_code: int,
-    raw_output: str,
-    duration_ms: float,
+    raw: TestRunRawOutput,
     max_chars: int = 3000,
 ) -> TestRunReport:
     """Parses pytest or unittest output into a structured TestRunReport with redacted logs."""
-    text = (raw_output or "").strip()
+    text = (raw.raw_output or "").strip()
     passed_count = 0
     failed_count = 0
     skipped_count = 0
     error_count = 0
 
-    if runner_used == "pytest":
+    if raw.runner_used == "pytest":
         m_pass = _PYTEST_PASSED_RE.search(text)
         m_fail = _PYTEST_FAILED_RE.search(text)
         m_skip = _PYTEST_SKIPPED_RE.search(text)
@@ -199,15 +207,15 @@ def parse_test_runner_output(
         excerpt = "... [salida inicial truncada]\n" + excerpt[-max_chars:]
     safe_excerpt, labels = redact(excerpt)
 
-    passed = exit_code == 0 and failed_count == 0 and error_count == 0
+    passed = raw.exit_code == 0 and failed_count == 0 and error_count == 0
     return TestRunReport(
-        project_name=project_name,
-        project_path=project_path,
-        runner_used=runner_used,
-        command_summary=command_summary,
+        project_name=raw.project_name,
+        project_path=raw.project_path,
+        runner_used=raw.runner_used,
+        command_summary=raw.command_summary,
         passed=passed,
-        exit_code=exit_code,
-        duration_ms=round(duration_ms, 2),
+        exit_code=raw.exit_code,
+        duration_ms=round(raw.duration_ms, 2),
         passed_count=passed_count,
         failed_count=failed_count,
         skipped_count=skipped_count,

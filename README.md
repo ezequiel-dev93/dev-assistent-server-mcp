@@ -1,6 +1,6 @@
-# 🧠 DevAssistant MCP Server v2.1: Guardián de Arquitectura, Linter AST, MADR, Memoria FTS5 & QA Freelance Toolkit
+# 🧠 DevAssistant MCP Server v2.2: Guardián Hexagonal & SOLID/POO, Linter AST, MADR, Memoria FTS5 & QA Toolkit
 
-[![Version](https://img.shields.io/badge/Version-2.1.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-2.2.0-brightgreen.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/MCP-1.x%20%26%202.x%20Compatible-purple.svg)](https://modelcontextprotocol.io/)
 [![Skill](https://img.shields.io/badge/Agent%20Skill-Available%20on%20Agensi-blue.svg)](https://www.agensi.io/r/EZEQUIELSUAREZ)
@@ -12,7 +12,7 @@ Servidor bajo el estándar **Model Context Protocol (MCP)** + CLI para CI/CD + p
 
 Convierte a cualquier agente de código (**Claude Code, Cursor, Antigravity, Claude Desktop, Copilot, Windsurf**) en un **Principal Software Architect y Lead QA Automation Engineer**:
 
-1. **🛡️ Auditor Estático de Arquitectura v2 (Grafo + AST + Ciclos + SARIF):** Construye el grafo de módulos resuelto (AST nativo para Python + extractor TypeScript/Astro/React), valida capas y paquetes externos según `devassistant.toml` o presets automáticos, detecta dependencias circulares (algoritmo de Tarjan SCC) y exporta reportes **SARIF 2.1.0** para Pull Requests en GitHub.
+1. **🛡️ Auditor Estático de Arquitectura + Guardrails SOLID/POO (Grafo + AST + Ciclos + SARIF):** Construye el grafo de módulos resuelto (AST nativo para Python + extractor TypeScript/Astro/React), valida capas y paquetes externos según `devassistant.toml` o presets automáticos, detecta dependencias circulares (Tarjan SCC), aplica guardrails SOLID/POO por AST (SRP métodos/clases, Parameter Creep, bloqueo de `setattr()` en `core/`/`use_cases/` y OCP `if/elif` dispatchers) y exporta reportes separados por severidad (`ERROR` vs `WARNING`) con recomendaciones concretas y **SARIF 2.1.0**.
 2. **🧠 Memoria Soberana v2 (SQLite FTS5 + BM25 + Versionado + Redacción de Secretos):** Persistencia local en `~/.dev-assistant/agent_memory.db` con búsqueda de texto completo sin tildes (`unicode61 remove_diacritics 2`), reemplazo evolutivo de decisiones (`supersedes`), combinación de alcance `project + global` y redacción automática de API Keys/Tokens antes de tocar disco.
 3. **📄 Gestión de ADRs en Formato MADR & Detección de Drift (`check_adr_drift`):** Versiona decisiones formales en `docs/adr/NNNN-slug.md` vinculadas a IDs de reglas (`enforced_by`) y verifica en tiempo real si algún cambio de código contradice un ADR aceptado.
 4. **🧪 Suite de Testing y QA Automatizado sin salir del Chat:** Prueba endpoints HTTP individuales o suites batch con inyección segura de credenciales locales (`auth_env_var`), auditoría estática de `.env` vs `docker-compose.yml`, inspección de salud de contenedores Docker y ejecución aislada de tests (`pytest`/`unittest`).
@@ -31,33 +31,36 @@ Convierte a cualquier agente de código (**Claude Code, Cursor, Antigravity, Cla
 ├── pyproject.toml                 # Empaquetado PEP 621 (dev-assistant-mcp) + Ruff + Pytest + Mypy
 ├── devassistant.toml              # Dogfooding: reglas con las que el servidor se audita a sí mismo
 ├── SKILL.md                       # Protocolo autónomo de 5 pasos para Agentes IA
-├── CHANGELOG.md                   # Historial de versiones (v2.0.0)
+├── CHANGELOG.md                   # Historial de versiones (v2.2.0)
 ├── src/
 │   ├── __init__.py                # Versión y mapeo limpio de paquete
 │   ├── __main__.py                # Soporte `python -m src` / `python -m dev_assistant_mcp`
-│   ├── cli.py                     # Driving Adapter CLI (`serve` default | `audit` | `memory` | `adr`)
+│   ├── cli.py                     # Driving Adapter CLI (`serve` default | `audit` | `memory` | `adr` | `qa`)
 │   ├── settings.py                # Configuración de usuario sin side-effects + migración segura de DB
-│   ├── server.py                  # Driving Adapter MCP (17 Tools, 3 Resources, 3 Prompts, Annotations)
+│   ├── server.py                  # Driving Adapter MCP (22 Tools, 3 Resources, 4 Prompts, Annotations)
 │   ├── core/                      # DOMINIO PURO (Solo Python stdlib + Pydantic v2)
 │   │   ├── errors.py
 │   │   ├── models.py
 │   │   ├── ports.py               # IProjectScanner, IMemoryRepository, IImportExtractor, IAdrRepository...
-│   │   └── services/              # Lógica pura sin I/O: redaction, cycles (Tarjan), rules_engine, drift, blueprint
+│   │   └── services/              # Lógica pura sin I/O: redaction, cycles (Tarjan), rules_engine, solid_auditor, drift, blueprint
 │   ├── tools/                     # Capa de Aplicación & Presentación Markdown
 │   │   ├── workspace_guard.py     # Frontera de seguridad de archivos multi-raíz
-│   │   ├── markdown_presenter.py  # Formateadores y delimitadores <stored_memory>
+│   │   ├── markdown_presenter.py  # Formateadores por severidad y delimitadores <stored_memory>/<http_response>
 │   │   ├── project_tools.py
 │   │   ├── memory_tools.py
-│   │   └── adr_tools.py
+│   │   ├── adr_tools.py
+│   │   └── qa_tools.py
 │   └── infrastructure/            # DRIVEN ADAPTERS
 │       ├── extractors/            # python_ast.py & typescript_regex.py
 │       ├── resolvers/             # module_resolver.py
-│       ├── config/                # toml_loader.py & presets (hexagonal, screaming, django)
-│       ├── scanner/               # filesystem_scanner.py (con poda rápida de node_modules)
+│       ├── config/                # toml_loader.py & presets (hexagonal, screaming, django) + [solid]
+│       ├── scanner/               # filesystem_scanner.py & project_inspector.py (con poda rápida de node_modules)
 │       ├── storage/               # migrations.py (PRAGMA user_version=4) & sqlite_memory.py (FTS5)
 │       ├── adr/                   # madr_filesystem.py (docs/adr/NNNN-slug.md)
+│       ├── http/                  # httpx_probe.py
+│       ├── runtime/               # process_qa_runner.py (entorno aislado anti-colisión PYTHONPATH)
 │       └── reporting/             # sarif.py (SARIF 2.1.0)
-└── tests/                         # 21 suites: Unit, Contract (SQLite + InMemory), Self-Audit & E2E MCP
+└── tests/                         # 45 tests: Unit, Contract (SQLite + InMemory), SOLID AST, Self-Audit & E2E MCP
 ```
 
 ---
@@ -100,12 +103,12 @@ pip install -e ".[dev]"
 
 ---
 
-## 🛠️ Catálogo Completo v2.1 (22 MCP Tools + Resources + Prompts)
+## 🛠️ Catálogo Completo v2.2 (22 MCP Tools + Resources + Prompts)
 
-### 📂 1. Exploración, Auditoría AST y Blueprints
+### 📂 1. Exploración, Auditoría AST, SOLID/POO y Blueprints
 * **`list_workspace_projects(workspace_path)`**: Escanea el workspace y detecta stacks (`FastAPI`, `Next.js`, `Astro`, `React`, `Django`, `NestJS`, `Streamlit`), tests y Docker.
 * **`inspect_project(project_name_or_path)`**: Radiografía arquitectónica con directrices para el LLM y resumen de README sanitizado.
-* **`audit_architecture(project_name_or_path)`**: Audita el grafo de módulos resuelto contra `devassistant.toml` o el preset autodetectado, reportando violaciones de capas, imports externos prohibidos y ciclos (Tarjan SCC).
+* **`audit_architecture(project_name_or_path)`**: Audita el grafo de módulos resuelto contra `devassistant.toml` o el preset autodetectado y evalúa guardrails **SOLID/POO** por AST Python (SRP funciones/parámetros/God Classes, bloqueo de `setattr()` en `core/`/`use_cases/` y OCP `if/elif` dispatchers), separando el reporte en `ERROR` bloqueante vs `WARNING` de deuda técnica con `archivo:línea` y recomendación de patrón.
 * **`get_feature_blueprint(project_name, feature_name)`**: Genera el plano exacto de archivos según la arquitectura del proyecto.
 * **`apply_blueprint(project_name, feature_name, dry_run=True)`**: Previsualiza o crea la estructura de una nueva feature sin sobrescribir archivos existentes.
 * **`get_author_profile()`**: Retorna el bloque de firma del desarrollador configurado en `~/.dev-assistant/config.toml` o `DEVASSISTANT_AUTHOR_*`.
@@ -192,6 +195,14 @@ severity = "error"
 id = "no-cycles"
 kind = "cycles"
 severity = "warning"
+
+[solid]
+enabled = true
+max_function_lines = 120
+max_params = 6
+max_class_lines = 350
+max_elif_branches = 4
+setattr_severity = "error"
 ```
 
 ---

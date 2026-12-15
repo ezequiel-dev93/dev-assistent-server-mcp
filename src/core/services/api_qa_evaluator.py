@@ -172,42 +172,40 @@ def _extract_json_metadata(body_text: str) -> Tuple[bool, Any, List[str]]:
     return True, parsed, top_keys
 
 
-def evaluate_endpoint_response(
+def _build_transport_error_result(
+    label_name: str,
     spec: EndpointRequestSpec,
     raw: HttpProbeRawResponse,
-    extra_secrets: Sequence[str] = (),
-    preview_limit: int = 500,
+    extra_secrets: Sequence[str],
 ) -> EndpointTestResult:
-    """Pure domain evaluator that checks status, latency, JSON keys, body substrings, and redacts secrets."""
-    label_name = spec.name.strip() or f"{spec.method.value} {spec.url}"
+    safe_err, err_labels = mask_sensitive_output(raw.error or "", extra_secrets=extra_secrets)
+    return EndpointTestResult(
+        name=label_name,
+        url=spec.url,
+        method=spec.method,
+        passed=False,
+        status_code=raw.status_code,
+        expected_status=spec.expected_status,
+        response_time_ms=round(raw.response_time_ms, 2),
+        checks=[
+            AssertionCheckResult(
+                check="transport",
+                passed=False,
+                expected="HTTP response",
+                actual="Connection/Request Error",
+                message=safe_err,
+            )
+        ],
+        redacted_labels=err_labels,
+        auth_injected_from_env=spec.auth_env_var,
+        error=safe_err,
+    )
 
-    if raw.error:
-        safe_err, err_labels = mask_sensitive_output(raw.error, extra_secrets=extra_secrets)
-        return EndpointTestResult(
-            name=label_name,
-            url=spec.url,
-            method=spec.method,
-            passed=False,
-            status_code=raw.status_code,
-            expected_status=spec.expected_status,
-            response_time_ms=round(raw.response_time_ms, 2),
-            checks=[
-                AssertionCheckResult(
-                    check="transport",
-                    passed=False,
-                    expected="HTTP response",
-                    actual="Connection/Request Error",
-                    message=safe_err,
-                )
-            ],
-            redacted_labels=err_labels,
-            auth_injected_from_env=spec.auth_env_var,
-            error=safe_err,
-        )
 
+def _check_status_and_latency(
+    spec: EndpointRequestSpec, raw: HttpProbeRawResponse, rounded_ms: float
+) -> List[AssertionCheckResult]:
     checks: List[AssertionCheckResult] = []
-
-    # 1. Status code assertion
     status_ok = raw.status_code == spec.expected_status
     checks.append(
         AssertionCheckResult(
@@ -222,9 +220,6 @@ def evaluate_endpoint_response(
             ),
         )
     )
-
-    # 2. Latency threshold assertion (optional)
-    rounded_ms = round(raw.response_time_ms, 2)
     if spec.max_response_time_ms is not None:
         latency_ok = rounded_ms <= spec.max_response_time_ms
         checks.append(
@@ -240,9 +235,16 @@ def evaluate_endpoint_response(
                 ),
             )
         )
+    return checks
 
-    # 3. JSON structure & expected keys assertions
-    is_json, parsed_json, json_top_keys = _extract_json_metadata(raw.body_text)
+
+def _check_json_and_body(
+    spec: EndpointRequestSpec,
+    raw: HttpProbeRawResponse,
+    is_json: bool,
+    parsed_json: Any,
+) -> List[AssertionCheckResult]:
+    checks: List[AssertionCheckResult] = []
     if spec.expected_json_keys:
         if not is_json:
             checks.append(
@@ -271,7 +273,6 @@ def evaluate_endpoint_response(
                     )
                 )
 
-    # 4. Expected substring in body (optional)
     if spec.expected_body_contains:
         contains_ok = spec.expected_body_contains in raw.body_text
         checks.append(
@@ -287,23 +288,39 @@ def evaluate_endpoint_response(
                 ),
             )
         )
+    return checks
 
-    # 5. Sanitized preview
+
+def evaluate_endpoint_response(
+    spec: EndpointRequestSpec,
+    raw: HttpProbeRawResponse,
+    extra_secrets: Sequence[str] = (),
+    preview_limit: int = 500,
+) -> EndpointTestResult:
+    """Pure domain evaluator that checks status, latency, JSON keys, body substrings, and redacts secrets."""
+    label_name = spec.name.strip() or f"{spec.method.value} {spec.url}"
+    if raw.error:
+        return _build_transport_error_result(label_name, spec, raw, extra_secrets)
+
+    rounded_ms = round(raw.response_time_ms, 2)
+    is_json, parsed_json, json_top_keys = _extract_json_metadata(raw.body_text)
+
+    checks = _check_status_and_latency(spec, raw, rounded_ms)
+    checks.extend(_check_json_and_body(spec, raw, is_json, parsed_json))
+
     raw_preview = raw.body_text.strip()
     truncated = len(raw_preview) > preview_limit
-    preview_slice = raw_preview[:preview_limit]
     safe_preview, red_labels = mask_sensitive_output(
-        preview_slice, extra_secrets=extra_secrets
+        raw_preview[:preview_limit], extra_secrets=extra_secrets
     )
     if truncated:
         safe_preview = f"{safe_preview}... [truncado, total {raw.size_bytes} bytes]"
 
-    all_passed = all(c.passed for c in checks)
     return EndpointTestResult(
         name=label_name,
         url=spec.url,
         method=spec.method,
-        passed=all_passed,
+        passed=all(c.passed for c in checks),
         status_code=raw.status_code,
         expected_status=spec.expected_status,
         response_time_ms=rounded_ms,

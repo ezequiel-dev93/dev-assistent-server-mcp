@@ -33,7 +33,7 @@ from src.infrastructure.storage.sqlite_memory import (
 )
 from src.server import build_container, build_server
 from src.settings import Settings, migrate_legacy_db_if_needed
-from src.tools.adr_tools import AdrTools
+from src.tools.adr_tools import AdrDecisionInput, AdrTools
 from src.tools.memory_tools import MemoryTools
 from src.tools.project_tools import ProjectTools
 from src.tools.workspace_guard import WorkspaceGuard
@@ -215,13 +215,19 @@ class TestAuditorV2AndDogfooding(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_dogfooding_self_audit_passes_with_zero_errors(self):
-        """DevAssistant MCP Server must pass its own strict hexagonal audit with 0 violations!"""
+        """DevAssistant MCP Server must pass its own strict hexagonal & SOLID audit with 0 errors and 0 warnings!"""
         report = self.scanner.audit_architecture(str(REPO_ROOT))
         errors = [v for v in report.violations if v.severity == Severity.ERROR]
+        warnings = [v for v in report.violations if v.severity == Severity.WARNING]
         self.assertEqual(
             errors,
             [],
-            f"Self-audit failed with violations: {errors}",
+            f"Self-audit failed with errors: {errors}",
+        )
+        self.assertEqual(
+            warnings,
+            [],
+            f"Self-audit failed with SOLID/architecture warnings: {warnings}",
         )
         self.assertTrue(report.is_compliant)
 
@@ -296,14 +302,16 @@ class TestMadrAdrAndDriftAndE2E(unittest.TestCase):
 
     def test_madr_lifecycle_and_drift_detection(self):
         res = self.container.adr_tools.record_decision(
-            project_name_or_path="billing_svc",
-            title="Isolate Domain from SQLite",
-            context="Domain entities must be persistence-agnostic.",
-            decision="Forbid sqlite3 and infrastructure imports inside src/core.",
-            consequences="Requires repository ports.",
-            status="accepted",
-            enforced_by="domain-no-frameworks,domain-no-infra",
-            tags="hexagonal,clean",
+            AdrDecisionInput(
+                project_name_or_path="billing_svc",
+                title="Isolate Domain from SQLite",
+                context="Domain entities must be persistence-agnostic.",
+                decision="Forbid sqlite3 and infrastructure imports inside src/core.",
+                consequences="Requires repository ports.",
+                status="accepted",
+                enforced_by="domain-no-frameworks,domain-no-infra",
+                tags="hexagonal,clean",
+            )
         )
         self.assertIn("ADR-0001", res)
         self.assertTrue((self.proj / "docs" / "adr" / "README.md").is_file())

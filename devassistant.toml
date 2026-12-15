@@ -27,3 +27,8 @@ description = "Domain layer (src/core) may only depend on Python stdlib and Pyda
 id = "no-cycles"
 kind = "cycles"
 severity = "error"
+
+[[exceptions]]
+rule = "solid-srp-max-params"
+files = ["src/server.py"]
+reason = "MCP @tool() handler signatures must expose flat parameters so clients generate clean JSON Schemas for LLM agents."

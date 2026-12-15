@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dev-assistant-mcp"
-version = "2.1.0"
-description = "Hexagonal Architecture Guardian, AST Linter, MADR Drift Detector, Sovereign FTS5 SQLite Memory & Freelance Automated QA MCP Server for AI Coding Agents."
+version = "2.2.0"
+description = "Hexagonal Architecture & SOLID/POO AST Guardian, MADR Drift Detector, Sovereign FTS5 SQLite Memory & Freelance Automated QA MCP Server for AI Coding Agents."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }

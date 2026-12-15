@@ -70,9 +70,13 @@ class ArchitectureViolation(BaseModel):
     rule_id: str = Field(default="layer-boundary", description="Identificador de la regla vulnerada")
     file_path: str = Field(description="Ruta relativa del archivo donde se detectó la violación")
     line_number: int = Field(description="Número de línea del import o dependencia prohibida")
-    offending_statement: str = Field(description="Sentencia de importación que viola la regla")
+    offending_statement: str = Field(description="Sentencia o símbolo que viola la regla")
     rule_broken: str = Field(description="Explicación de la regla arquitectónica vulnerada")
     severity: Severity = Field(default=Severity.ERROR, description="Nivel de severidad (ERROR, WARNING, INFO)")
+    recommendation: Optional[str] = Field(
+        default=None,
+        description="Recomendación concreta de patrón de diseño o refactorización",
+    )
 
 
 class ArchitectureAuditReport(BaseModel):
@@ -127,6 +131,52 @@ class RuleException(BaseModel):
     expires: Optional[str] = Field(default=None, description="Fecha ISO YYYY-MM-DD de expiración")
 
 
+class SolidRulesConfig(BaseModel):
+    enabled: bool = Field(
+        default=True,
+        description="Activa o desactiva los guardrails SOLID y POO por AST en Python",
+    )
+    scope_globs: List[str] = Field(
+        default_factory=lambda: ["src/**"],
+        description="Patrones glob relativos donde aplican los chequeos de SRP y OCP",
+    )
+    max_function_lines: int = Field(
+        default=120,
+        ge=10,
+        description="Máximo de líneas permitido por función/método antes de alertar SRP",
+    )
+    max_params: int = Field(
+        default=6,
+        ge=1,
+        description="Máximo de parámetros por función/método excluyendo self/cls (Parameter Creep)",
+    )
+    max_class_lines: int = Field(
+        default=350,
+        ge=20,
+        description="Máximo de líneas permitido por clase antes de alertar God Class",
+    )
+    max_elif_branches: int = Field(
+        default=4,
+        ge=2,
+        description="Cantidad mínima de ramas if/elif comparando la misma variable contra strings (OCP)",
+    )
+    disallow_setattr_globs: List[str] = Field(
+        default_factory=lambda: [
+            "src/use_cases/**",
+            "src/**/use_cases/**",
+            "use_cases/**",
+            "src/core/**",
+            "src/**/core/**",
+            "core/**",
+        ],
+        description="Patrones glob donde setattr() está prohibido por encapsulamiento y thread-safety",
+    )
+    srp_severity: Severity = Field(default=Severity.WARNING)
+    god_class_severity: Severity = Field(default=Severity.WARNING)
+    setattr_severity: Severity = Field(default=Severity.ERROR)
+    ocp_severity: Severity = Field(default=Severity.WARNING)
+
+
 class ProjectRules(BaseModel):
     version: int = Field(default=1)
     preset: str = Field(default="auto")
@@ -134,6 +184,7 @@ class ProjectRules(BaseModel):
     layer_rules: List[LayerRule] = Field(default_factory=list)
     external_rules: List[ExternalRule] = Field(default_factory=list)
     cycle_rule: Optional[CycleRule] = Field(default=None)
+    solid: SolidRulesConfig = Field(default_factory=SolidRulesConfig)
     exceptions: List[RuleException] = Field(default_factory=list)
 
 

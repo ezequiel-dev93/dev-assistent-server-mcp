@@ -51,11 +51,14 @@ def format_audit_sarif(
                 "shortDescription": {"text": v.rule_broken},
                 "defaultConfiguration": {"level": _SARIF_LEVEL_MAP[v.severity]},
             }
+        msg_text = f"{v.rule_broken} (statement: `{v.offending_statement}`)"
+        if v.recommendation:
+            msg_text += f" Recommendation: {v.recommendation}"
         results.append(
             {
                 "ruleId": v.rule_id,
                 "level": _SARIF_LEVEL_MAP[v.severity],
-                "message": {"text": f"{v.rule_broken} (statement: `{v.offending_statement}`)"},
+                "message": {"text": msg_text},
                 "locations": [
                     {
                         "physicalLocation": {

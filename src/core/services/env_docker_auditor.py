@@ -40,6 +40,20 @@ class ParsedEnvVar:
     has_leaked_secret_pattern: bool
 
 
+@dataclass(frozen=True)
+class EnvDockerSnapshot:
+    """Parameter Object capturing static `.env` and Docker files for pure domain auditing."""
+
+    project_name: str
+    project_path: str
+    env_content: Optional[str] = None
+    env_example_content: Optional[str] = None
+    env_example_name: str = ".env.example"
+    compose_files: Optional[Mapping[str, str]] = None
+    dockerfiles: Optional[Mapping[str, str]] = None
+    dockerignore_content: Optional[str] = None
+
+
 def _strip_quotes_and_inline_comment(raw_val: str) -> str:
     val = raw_val.strip()
     if not val:
@@ -166,6 +180,93 @@ def _detect_compose_hardcoded_secrets(file_name: str, content: str) -> List[EnvD
     return findings
 
 
+def _check_dockerfile_from_line(
+    file_name: str, line: str, upper: str, stage_aliases: Set[str]
+) -> List[EnvDockerFinding]:
+    parts = line.split()
+    img_idx = 1
+    while img_idx < len(parts) and parts[img_idx].startswith("--"):
+        img_idx += 1
+    if img_idx >= len(parts):
+        return []
+
+    image_ref = parts[img_idx]
+    if " AS " in upper:
+        stage_aliases.add(parts[-1].lower())
+
+    img_low = image_ref.lower()
+    if img_low in stage_aliases or img_low == "scratch" or "$" in image_ref:
+        return []
+
+    if ":" not in image_ref and "@" not in image_ref:
+        return [
+            EnvDockerFinding(
+                rule_id="dockerfile-unpinned-base-image",
+                severity=Severity.WARNING,
+                file_path=file_name,
+                key_or_target=image_ref,
+                message=f"Imagen base `{image_ref}` sin tag de versión explícito (equivale a `:latest`).",
+                remediation="Fijar una versión específica (ej. `python:3.11-slim`) para builds reproducibles.",
+            )
+        ]
+    if img_low.endswith(":latest"):
+        return [
+            EnvDockerFinding(
+                rule_id="dockerfile-unpinned-base-image",
+                severity=Severity.WARNING,
+                file_path=file_name,
+                key_or_target=image_ref,
+                message=f"Imagen base `{image_ref}` utiliza el tag mutable `:latest`.",
+                remediation="Fijar una versión inmutable o digest para evitar roturas inesperadas en CI/CD.",
+            )
+        ]
+    return []
+
+
+def _check_dockerignore_for_context(
+    file_name: str, dockerignore_content: Optional[str]
+) -> List[EnvDockerFinding]:
+    if dockerignore_content is None:
+        return [
+            EnvDockerFinding(
+                rule_id="dockerignore-missing",
+                severity=Severity.WARNING,
+                file_path=".dockerignore",
+                key_or_target="COPY . .",
+                message=(
+                    f"`{file_name}` ejecuta `COPY . .` pero el proyecto no tiene `.dockerignore` "
+                    "(riesgo de empaquetar `.env`, `.git`, `venv` o `node_modules` en la imagen)."
+                ),
+                remediation="Crear un archivo `.dockerignore` que excluya `.env*`, `.git`, `.venv`, `node_modules` y `__pycache__`.",
+            )
+        ]
+
+    ignore_lines = [
+        ln.strip()
+        for ln in dockerignore_content.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    ignores_env = any(
+        pat in (".env", ".env*", "*.env", "**/.env", "**/.env*") for pat in ignore_lines
+    )
+    if ignores_env:
+        return []
+
+    return [
+        EnvDockerFinding(
+            rule_id="dockerignore-exposes-env",
+            severity=Severity.ERROR,
+            file_path=".dockerignore",
+            key_or_target=".env",
+            message=(
+                f"`{file_name}` usa `COPY . .` y `.dockerignore` NO excluye `.env`, "
+                "exponiendo secretos locales dentro de las capas de la imagen Docker."
+            ),
+            remediation="Agregar `.env` y `.env.*` (con excepción `!.env.example` si fuera necesario) en `.dockerignore`.",
+        )
+    ]
+
+
 def _audit_dockerfile(
     file_name: str,
     content: str,
@@ -185,52 +286,15 @@ def _audit_dockerfile(
         upper = line.upper()
 
         if upper.startswith("FROM "):
-            parts = line.split()
-            # Handle `FROM [--platform=...] image [AS alias]`
-            img_idx = 1
-            while img_idx < len(parts) and parts[img_idx].startswith("--"):
-                img_idx += 1
-            if img_idx < len(parts):
-                image_ref = parts[img_idx]
-                if " AS " in upper:
-                    alias = parts[-1].lower()
-                    stage_aliases.add(alias)
-
-                img_low = image_ref.lower()
-                if img_low not in stage_aliases and img_low != "scratch" and "$" not in image_ref:
-                    if ":" not in image_ref and "@" not in image_ref:
-                        findings.append(
-                            EnvDockerFinding(
-                                rule_id="dockerfile-unpinned-base-image",
-                                severity=Severity.WARNING,
-                                file_path=file_name,
-                                key_or_target=image_ref,
-                                message=f"Imagen base `{image_ref}` sin tag de versión explícito (equivale a `:latest`).",
-                                remediation="Fijar una versión específica (ej. `python:3.11-slim`) para builds reproducibles.",
-                            )
-                        )
-                    elif img_low.endswith(":latest"):
-                        findings.append(
-                            EnvDockerFinding(
-                                rule_id="dockerfile-unpinned-base-image",
-                                severity=Severity.WARNING,
-                                file_path=file_name,
-                                key_or_target=image_ref,
-                                message=f"Imagen base `{image_ref}` utiliza el tag mutable `:latest`.",
-                                remediation="Fijar una versión inmutable o digest para evitar roturas inesperadas en CI/CD.",
-                            )
-                        )
-
+            findings.extend(_check_dockerfile_from_line(file_name, line, upper, stage_aliases))
         elif upper.startswith("USER "):
             parts = line.split()
             if len(parts) >= 2:
                 has_user = True
                 last_user = parts[1].strip().lower()
-
         elif upper.startswith("HEALTHCHECK "):
             if "NONE" not in upper:
                 has_healthcheck = True
-
         elif upper.startswith(("COPY ", "ADD ")):
             if re.search(r"(?i)\b(?:COPY|ADD)\s+(?:--\S+\s+)*\.env\b", line):
                 findings.append(
@@ -271,122 +335,52 @@ def _audit_dockerfile(
         )
 
     if copies_context:
-        if dockerignore_content is None:
-            findings.append(
-                EnvDockerFinding(
-                    rule_id="dockerignore-missing",
-                    severity=Severity.WARNING,
-                    file_path=".dockerignore",
-                    key_or_target="COPY . .",
-                    message=(
-                        f"`{file_name}` ejecuta `COPY . .` pero el proyecto no tiene `.dockerignore` "
-                        "(riesgo de empaquetar `.env`, `.git`, `venv` o `node_modules` en la imagen)."
-                    ),
-                    remediation="Crear un archivo `.dockerignore` que excluya `.env*`, `.git`, `.venv`, `node_modules` y `__pycache__`.",
-                )
-            )
-        else:
-            ignore_lines = [
-                ln.strip()
-                for ln in dockerignore_content.splitlines()
-                if ln.strip() and not ln.strip().startswith("#")
-            ]
-            ignores_env = any(
-                pat in (".env", ".env*", "*.env", "**/.env", "**/.env*") for pat in ignore_lines
-            )
-            if not ignores_env:
-                findings.append(
-                    EnvDockerFinding(
-                        rule_id="dockerignore-exposes-env",
-                        severity=Severity.ERROR,
-                        file_path=".dockerignore",
-                        key_or_target=".env",
-                        message=(
-                            f"`{file_name}` usa `COPY . .` y `.dockerignore` NO excluye `.env`, "
-                            "exponiendo secretos locales dentro de las capas de la imagen Docker."
-                        ),
-                        remediation="Agregar `.env` y `.env.*` (con excepción `!.env.example` si fuera necesario) en `.dockerignore`.",
-                    )
-                )
+        findings.extend(_check_dockerignore_for_context(file_name, dockerignore_content))
 
     return findings
 
 
-def audit_project_env_and_docker(
-    project_name: str,
-    project_path: str,
-    env_content: Optional[str] = None,
-    env_example_content: Optional[str] = None,
-    env_example_name: str = ".env.example",
-    compose_files: Optional[Mapping[str, str]] = None,
-    dockerfiles: Optional[Mapping[str, str]] = None,
-    dockerignore_content: Optional[str] = None,
-) -> EnvDockerAuditReport:
-    """
-    Pure domain auditor for `.env`, `.env.example`, `docker-compose.yml`, `Dockerfile`, and `.dockerignore`.
-    Zero filesystem I/O and zero exposure of secret values.
-    """
-    compose_map = dict(compose_files or {})
-    dockerfile_map = dict(dockerfiles or {})
-
-    env_files_found: List[str] = []
-    if env_content is not None:
-        env_files_found.append(".env")
-    if env_example_content is not None:
-        env_files_found.append(env_example_name)
-
-    docker_files_found: List[str] = [
-        *sorted(dockerfile_map.keys()),
-        *sorted(compose_map.keys()),
-    ]
-    if dockerignore_content is not None:
-        docker_files_found.append(".dockerignore")
-
-    env_vars = parse_dotenv_metadata(env_content) if env_content is not None else {}
-    example_vars = (
-        parse_dotenv_metadata(env_example_content) if env_example_content is not None else {}
-    )
-
-    documented_keys = sorted(example_vars.keys())
-    configured_keys = sorted(env_vars.keys())
-
+def _audit_env_sync(
+    snapshot: EnvDockerSnapshot,
+    env_vars: Dict[str, ParsedEnvVar],
+    example_vars: Dict[str, ParsedEnvVar],
+) -> Tuple[List[EnvDockerFinding], List[str], List[str], List[str], List[str]]:
     findings: List[EnvDockerFinding] = []
     missing_in_env: List[str] = []
     empty_in_env: List[str] = []
     placeholder_in_env: List[str] = []
     undocumented_in_example: List[str] = []
+    example_name = snapshot.env_example_name
 
-    # 1. Check if .env.example leaked a real secret
     for k, meta in example_vars.items():
         if meta.has_leaked_secret_pattern:
             findings.append(
                 EnvDockerFinding(
                     rule_id="env-example-leaked-secret",
                     severity=Severity.ERROR,
-                    file_path=env_example_name,
+                    file_path=example_name,
                     key_or_target=k,
                     message=(
-                        f"Posible credencial real detectada en `{env_example_name}` para la clave `{k}` "
+                        f"Posible credencial real detectada en `{example_name}` para la clave `{k}` "
                         "(valor redactado por seguridad)."
                     ),
-                    remediation=f"Reemplazar el valor de `{k}` en `{env_example_name}` por un placeholder seguro y rotar la clave si fue versionada en Git.",
+                    remediation=f"Reemplazar el valor de `{k}` en `{example_name}` por un placeholder seguro y rotar la clave si fue versionada en Git.",
                 )
             )
 
-    # 2. Cross-check .env vs .env.example
-    if env_example_content is not None and env_content is None:
+    if snapshot.env_example_content is not None and snapshot.env_content is None:
         findings.append(
             EnvDockerFinding(
                 rule_id="env-file-missing",
                 severity=Severity.WARNING,
                 file_path=".env",
                 key_or_target=".env",
-                message=f"Existe `{env_example_name}` ({len(documented_keys)} variables), pero no existe archivo `.env` local.",
-                remediation=f"Copiar `{env_example_name}` a `.env` y completar los valores del entorno local.",
+                message=f"Existe `{example_name}` ({len(example_vars)} variables), pero no existe archivo `.env` local.",
+                remediation=f"Copiar `{example_name}` a `.env` y completar los valores del entorno local.",
             )
         )
-    elif env_content is not None:
-        for k in documented_keys:
+    elif snapshot.env_content is not None:
+        for k in sorted(example_vars.keys()):
             if k not in env_vars:
                 missing_in_env.append(k)
                 findings.append(
@@ -395,7 +389,7 @@ def audit_project_env_and_docker(
                         severity=Severity.ERROR,
                         file_path=".env",
                         key_or_target=k,
-                        message=f"La variable `{k}` está declarada en `{env_example_name}` pero falta en `.env`.",
+                        message=f"La variable `{k}` está declarada en `{example_name}` pero falta en `.env`.",
                         remediation=f"Definir `{k}=...` en el archivo `.env` local.",
                     )
                 )
@@ -426,23 +420,29 @@ def audit_project_env_and_docker(
                     )
                 )
 
-            if env_example_content is not None and k not in example_vars:
+            if snapshot.env_example_content is not None and k not in example_vars:
                 undocumented_in_example.append(k)
                 findings.append(
                     EnvDockerFinding(
                         rule_id="env-undocumented-key",
                         severity=Severity.INFO,
-                        file_path=env_example_name,
+                        file_path=example_name,
                         key_or_target=k,
-                        message=f"La variable `{k}` existe en `.env` pero no está documentada en `{env_example_name}`.",
-                        remediation=f"Agregar `{k}=<placeholder>` en `{env_example_name}` para mantener sincronizado al equipo.",
+                        message=f"La variable `{k}` existe en `.env` pero no está documentada en `{example_name}`.",
+                        remediation=f"Agregar `{k}=<placeholder>` en `{example_name}` para mantener sincronizado al equipo.",
                     )
                 )
 
-    # 3. Audit docker-compose files
-    all_compose_vars: Set[str] = set()
-    known_keys = set(env_vars.keys()) if env_content is not None else set(example_vars.keys())
+    return findings, missing_in_env, empty_in_env, placeholder_in_env, undocumented_in_example
 
+
+def _audit_compose_files(
+    compose_map: Mapping[str, str],
+    env_vars: Dict[str, ParsedEnvVar],
+    known_keys: Set[str],
+) -> Tuple[Set[str], List[EnvDockerFinding]]:
+    all_compose_vars: Set[str] = set()
+    findings: List[EnvDockerFinding] = []
     for compose_name, compose_text in sorted(compose_map.items()):
         ref_vars, req_vars = _extract_compose_interpolations(compose_text)
         all_compose_vars.update(ref_vars)
@@ -464,18 +464,59 @@ def audit_project_env_and_docker(
                     )
                 )
         findings.extend(_detect_compose_hardcoded_secrets(compose_name, compose_text))
+    return all_compose_vars, findings
 
-    # 4. Audit Dockerfiles & .dockerignore
+
+def audit_project_env_and_docker(snapshot: EnvDockerSnapshot) -> EnvDockerAuditReport:
+    """
+    Pure domain auditor for `.env`, `.env.example`, `docker-compose.yml`, `Dockerfile`, and `.dockerignore`.
+    Zero filesystem I/O and zero exposure of secret values.
+    """
+    compose_map = dict(snapshot.compose_files or {})
+    dockerfile_map = dict(snapshot.dockerfiles or {})
+
+    env_files_found: List[str] = []
+    if snapshot.env_content is not None:
+        env_files_found.append(".env")
+    if snapshot.env_example_content is not None:
+        env_files_found.append(snapshot.env_example_name)
+
+    docker_files_found: List[str] = [
+        *sorted(dockerfile_map.keys()),
+        *sorted(compose_map.keys()),
+    ]
+    if snapshot.dockerignore_content is not None:
+        docker_files_found.append(".dockerignore")
+
+    env_vars = parse_dotenv_metadata(snapshot.env_content) if snapshot.env_content is not None else {}
+    example_vars = (
+        parse_dotenv_metadata(snapshot.env_example_content)
+        if snapshot.env_example_content is not None
+        else {}
+    )
+
+    (
+        findings,
+        missing_in_env,
+        empty_in_env,
+        placeholder_in_env,
+        undocumented_in_example,
+    ) = _audit_env_sync(snapshot, env_vars, example_vars)
+
+    known_keys = set(env_vars.keys()) if snapshot.env_content is not None else set(example_vars.keys())
+    all_compose_vars, compose_findings = _audit_compose_files(compose_map, env_vars, known_keys)
+    findings.extend(compose_findings)
+
     for df_name, df_text in sorted(dockerfile_map.items()):
-        findings.extend(_audit_dockerfile(df_name, df_text, dockerignore_content))
+        findings.extend(_audit_dockerfile(df_name, df_text, snapshot.dockerignore_content))
 
     return EnvDockerAuditReport(
-        project_name=project_name,
-        project_path=project_path,
+        project_name=snapshot.project_name,
+        project_path=snapshot.project_path,
         env_files_found=env_files_found,
         docker_files_found=docker_files_found,
-        documented_env_keys=documented_keys,
-        configured_env_keys=configured_keys,
+        documented_env_keys=sorted(example_vars.keys()),
+        configured_env_keys=sorted(env_vars.keys()),
         compose_referenced_keys=sorted(all_compose_vars),
         missing_in_env=sorted(missing_in_env),
         empty_in_env=sorted(empty_in_env),

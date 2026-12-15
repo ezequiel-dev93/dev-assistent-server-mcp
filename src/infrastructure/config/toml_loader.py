@@ -13,6 +13,7 @@ from ...core.models import (
     ProjectRules,
     RuleException,
     Severity,
+    SolidRulesConfig,
 )
 from ...core.ports import IProjectConfigLoader
 
@@ -47,144 +48,160 @@ DEFAULT_FORBIDDEN_IN_UI = [
 ]
 
 
+def _build_hexagonal_preset(preset: str) -> ProjectRules:
+    return ProjectRules(
+        version=1,
+        preset=preset,
+        layers={
+            "domain": [
+                "src/core/**",
+                "src/**/core/**",
+                "core/**",
+                "src/domain/**",
+                "src/**/domain/**",
+                "domain/**",
+                "src/ports/**",
+                "ports/**",
+            ],
+            "application": [
+                "src/application/**",
+                "src/**/application/**",
+                "application/**",
+                "src/use_cases/**",
+                "src/tools/**",
+                "src/**/tools/**",
+            ],
+            "infrastructure": [
+                "src/infrastructure/**",
+                "src/**/infrastructure/**",
+                "infrastructure/**",
+                "src/adapters/**",
+                "src/**/adapters/**",
+                "adapters/**",
+            ],
+            "ui": [
+                "src/components/**",
+                "src/**/components/**",
+                "components/**",
+            ],
+        },
+        layer_rules=[
+            LayerRule(
+                id="domain-no-infra",
+                from_layer="domain",
+                disallow_layers=["infrastructure", "application", "ui"],
+                severity=Severity.ERROR,
+                description=(
+                    "Hexagonal Architecture Violation: Core/Domain layer cannot depend on "
+                    "infrastructure, adapters, or delivery layers. Inject via Ports instead."
+                ),
+            )
+        ],
+        external_rules=[
+            ExternalRule(
+                id="domain-no-frameworks",
+                from_layer="domain",
+                disallow_external=list(DEFAULT_FORBIDDEN_IN_DOMAIN),
+                severity=Severity.ERROR,
+            ),
+            ExternalRule(
+                id="ui-no-db",
+                from_layer="ui",
+                disallow_external=list(DEFAULT_FORBIDDEN_IN_UI),
+                severity=Severity.ERROR,
+                description=(
+                    "Screaming/Clean UI Violation: UI Component directly imports persistence/DB "
+                    "client. Delegate data access to a Service or Use Case."
+                ),
+            ),
+        ],
+        cycle_rule=CycleRule(id="no-cycles", enabled=True, severity=Severity.WARNING),
+    )
+
+
+def _build_screaming_preset(_preset: str) -> ProjectRules:
+    return ProjectRules(
+        version=1,
+        preset="screaming-ts",
+        layers={
+            "ui": [
+                "src/components/**",
+                "src/modules/**/components/**",
+                "src/features/**/components/**",
+                "components/**",
+            ],
+            "services": [
+                "src/services/**",
+                "src/modules/**/services/**",
+                "src/features/**/services/**",
+            ],
+            "domain": [
+                "src/core/**",
+                "src/domain/**",
+            ],
+        },
+        layer_rules=[],
+        external_rules=[
+            ExternalRule(
+                id="ui-no-db",
+                from_layer="ui",
+                disallow_external=list(DEFAULT_FORBIDDEN_IN_UI),
+                severity=Severity.ERROR,
+                description=(
+                    "Screaming/Clean UI Violation: UI Component directly imports persistence/DB "
+                    "client. Delegate data access to a Service or Use Case."
+                ),
+            ),
+            ExternalRule(
+                id="domain-no-frameworks",
+                from_layer="domain",
+                disallow_external=list(DEFAULT_FORBIDDEN_IN_DOMAIN),
+                severity=Severity.ERROR,
+            ),
+        ],
+        cycle_rule=CycleRule(id="no-cycles", enabled=True, severity=Severity.WARNING),
+    )
+
+
+def _build_django_preset(_preset: str) -> ProjectRules:
+    return ProjectRules(
+        version=1,
+        preset="django",
+        layers={
+            "models": ["**/models.py", "**/models/**"],
+            "views": ["**/views.py", "**/views/**"],
+        },
+        layer_rules=[
+            LayerRule(
+                id="models-no-views",
+                from_layer="models",
+                disallow_layers=["views"],
+                severity=Severity.ERROR,
+                description="Django Architecture Violation: Models must not import Views.",
+            )
+        ],
+        external_rules=[],
+        cycle_rule=CycleRule(id="no-cycles", enabled=True, severity=Severity.WARNING),
+    )
+
+
+_PRESET_REGISTRY = {
+    "hexagonal-python": _build_hexagonal_preset,
+    "hexagonal": _build_hexagonal_preset,
+    "clean-layered-python": _build_hexagonal_preset,
+    "clean_layered": _build_hexagonal_preset,
+    "screaming-ts": _build_screaming_preset,
+    "screaming": _build_screaming_preset,
+    "django": _build_django_preset,
+}
+
+
 def build_preset_rules(preset_name: str) -> ProjectRules:
     preset = preset_name.lower().strip()
-
-    if preset in ("hexagonal-python", "hexagonal", "clean-layered-python", "clean_layered"):
-        return ProjectRules(
-            version=1,
-            preset=preset,
-            layers={
-                "domain": [
-                    "src/core/**",
-                    "src/**/core/**",
-                    "core/**",
-                    "src/domain/**",
-                    "src/**/domain/**",
-                    "domain/**",
-                    "src/ports/**",
-                    "ports/**",
-                ],
-                "application": [
-                    "src/application/**",
-                    "src/**/application/**",
-                    "application/**",
-                    "src/use_cases/**",
-                    "src/tools/**",
-                    "src/**/tools/**",
-                ],
-                "infrastructure": [
-                    "src/infrastructure/**",
-                    "src/**/infrastructure/**",
-                    "infrastructure/**",
-                    "src/adapters/**",
-                    "src/**/adapters/**",
-                    "adapters/**",
-                ],
-                "ui": [
-                    "src/components/**",
-                    "src/**/components/**",
-                    "components/**",
-                ],
-            },
-            layer_rules=[
-                LayerRule(
-                    id="domain-no-infra",
-                    from_layer="domain",
-                    disallow_layers=["infrastructure", "application", "ui"],
-                    severity=Severity.ERROR,
-                    description=(
-                        "Hexagonal Architecture Violation: Core/Domain layer cannot depend on "
-                        "infrastructure, adapters, or delivery layers. Inject via Ports instead."
-                    ),
-                )
-            ],
-            external_rules=[
-                ExternalRule(
-                    id="domain-no-frameworks",
-                    from_layer="domain",
-                    disallow_external=list(DEFAULT_FORBIDDEN_IN_DOMAIN),
-                    severity=Severity.ERROR,
-                ),
-                ExternalRule(
-                    id="ui-no-db",
-                    from_layer="ui",
-                    disallow_external=list(DEFAULT_FORBIDDEN_IN_UI),
-                    severity=Severity.ERROR,
-                    description=(
-                        "Screaming/Clean UI Violation: UI Component directly imports persistence/DB "
-                        "client. Delegate data access to a Service or Use Case."
-                    ),
-                ),
-            ],
-            cycle_rule=CycleRule(id="no-cycles", enabled=True, severity=Severity.WARNING),
-        )
-
-    if preset in ("screaming-ts", "screaming"):
-        return ProjectRules(
-            version=1,
-            preset="screaming-ts",
-            layers={
-                "ui": [
-                    "src/components/**",
-                    "src/modules/**/components/**",
-                    "src/features/**/components/**",
-                    "components/**",
-                ],
-                "services": [
-                    "src/services/**",
-                    "src/modules/**/services/**",
-                    "src/features/**/services/**",
-                ],
-                "domain": [
-                    "src/core/**",
-                    "src/domain/**",
-                ],
-            },
-            layer_rules=[],
-            external_rules=[
-                ExternalRule(
-                    id="ui-no-db",
-                    from_layer="ui",
-                    disallow_external=list(DEFAULT_FORBIDDEN_IN_UI),
-                    severity=Severity.ERROR,
-                    description=(
-                        "Screaming/Clean UI Violation: UI Component directly imports persistence/DB "
-                        "client. Delegate data access to a Service or Use Case."
-                    ),
-                ),
-                ExternalRule(
-                    id="domain-no-frameworks",
-                    from_layer="domain",
-                    disallow_external=list(DEFAULT_FORBIDDEN_IN_DOMAIN),
-                    severity=Severity.ERROR,
-                ),
-            ],
-            cycle_rule=CycleRule(id="no-cycles", enabled=True, severity=Severity.WARNING),
-        )
-
-    if preset == "django":
-        return ProjectRules(
-            version=1,
-            preset="django",
-            layers={
-                "models": ["**/models.py", "**/models/**"],
-                "views": ["**/views.py", "**/views/**"],
-            },
-            layer_rules=[
-                LayerRule(
-                    id="models-no-views",
-                    from_layer="models",
-                    disallow_layers=["views"],
-                    severity=Severity.ERROR,
-                    description="Django Architecture Violation: Models must not import Views.",
-                )
-            ],
-            external_rules=[],
-            cycle_rule=CycleRule(id="no-cycles", enabled=True, severity=Severity.WARNING),
-        )
-
-    return build_preset_rules("hexagonal-python")
+    builder = _PRESET_REGISTRY.get(preset)
+    if builder is not None:
+        return builder(preset)
+    return _build_hexagonal_preset("hexagonal-python")
 
 
 def _validate_glob_patterns(layers: Dict[str, List[str]]) -> None:
@@ -198,6 +215,54 @@ def _validate_glob_patterns(layers: Dict[str, List[str]]) -> None:
                     f"Invalid glob pattern '{pat}' in layer '{layer_name}': "
                     f"patterns must be relative and cannot contain '..'"
                 )
+
+
+def _parse_severity(raw_value: Any, context: str) -> Severity:
+    sev_str = str(raw_value).upper()
+    try:
+        return Severity(sev_str)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid severity '{sev_str}' in {context}") from exc
+
+
+def _parse_solid_config(raw_solid: Any, base: SolidRulesConfig) -> SolidRulesConfig:
+    if not isinstance(raw_solid, dict):
+        raise ConfigError("[solid] section in configuration must be a TOML table.")
+
+    data = base.model_dump()
+    if "enabled" in raw_solid:
+        data["enabled"] = bool(raw_solid["enabled"])
+
+    for int_field in (
+        "max_function_lines",
+        "max_params",
+        "max_class_lines",
+        "max_elif_branches",
+    ):
+        if int_field in raw_solid:
+            raw_val = raw_solid[int_field]
+            if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+                raise ConfigError(f"[solid].{int_field} must be an integer.")
+            data[int_field] = raw_val
+
+    for glob_field in ("scope_globs", "disallow_setattr_globs"):
+        if glob_field in raw_solid:
+            _validate_glob_patterns({glob_field: raw_solid[glob_field]})
+            data[glob_field] = [str(x) for x in raw_solid[glob_field]]
+
+    for sev_field in (
+        "srp_severity",
+        "god_class_severity",
+        "setattr_severity",
+        "ocp_severity",
+    ):
+        if sev_field in raw_solid:
+            data[sev_field] = _parse_severity(raw_solid[sev_field], f"[solid].{sev_field}")
+
+    try:
+        return SolidRulesConfig(**data)
+    except Exception as exc:
+        raise ConfigError(f"Invalid [solid] configuration: {exc}") from exc
 
 
 class TomlProjectConfigLoader(IProjectConfigLoader):
@@ -292,6 +357,9 @@ class TomlProjectConfigLoader(IProjectConfigLoader):
             base_rules.layer_rules = layer_rules
             base_rules.external_rules = external_rules
             base_rules.cycle_rule = cycle_rule
+
+        if "solid" in raw_cfg:
+            base_rules.solid = _parse_solid_config(raw_cfg["solid"], base_rules.solid)
 
         if "exceptions" in raw_cfg and isinstance(raw_cfg["exceptions"], list):
             excs: List[RuleException] = []

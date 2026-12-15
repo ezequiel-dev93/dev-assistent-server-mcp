@@ -1,5 +1,6 @@
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
@@ -19,7 +20,10 @@ from ..core.services.api_qa_evaluator import (
     evaluate_endpoint_response,
     validate_probe_url,
 )
-from ..core.services.env_docker_auditor import audit_project_env_and_docker
+from ..core.services.env_docker_auditor import (
+    EnvDockerSnapshot,
+    audit_project_env_and_docker,
+)
 from .markdown_presenter import (
     render_api_suite_report,
     render_docker_stack_report,
@@ -31,6 +35,41 @@ from .workspace_guard import WorkspaceGuard
 
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_SUITE_ENDPOINTS = 30
+
+
+@dataclass(frozen=True)
+class EndpointTestInput:
+    """Parameter Object for executing a single HTTP endpoint QA probe."""
+
+    url: str
+    method: str = "GET"
+    expected_status: int = 200
+    payload: Optional[Any] = None
+    headers: Optional[Dict[str, str]] = None
+    query_params: Optional[Dict[str, str]] = None
+    expected_json_keys: Union[str, Sequence[str], None] = None
+    expected_body_contains: Optional[str] = None
+    max_response_time_ms: Optional[float] = None
+    auth_env_var: Optional[str] = None
+    auth_scheme: str = "Bearer"
+    auth_header: str = "Authorization"
+    timeout_seconds: float = 10.0
+    allow_private_network: bool = True
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class ApiSuiteInput:
+    """Parameter Object for executing a batch HTTP API QA test suite."""
+
+    endpoints: Sequence[Mapping[str, Any]]
+    base_url: str = ""
+    suite_name: str = "API QA Suite"
+    auth_env_var: str = ""
+    auth_scheme: str = "Bearer"
+    auth_header: str = "Authorization"
+    timeout_seconds: float = 10.0
+    allow_private_network: bool = True
 
 
 def _parse_expected_keys(raw_keys: Union[str, Sequence[str], None]) -> List[str]:
@@ -49,6 +88,56 @@ def _join_base_and_path(base_url: str, path_or_url: str) -> str:
     if not cleaned_target:
         return cleaned_base
     return f"{cleaned_base.rstrip('/')}/{cleaned_target.lstrip('/')}"
+
+
+def _load_env_docker_snapshot(project_dir: Path) -> EnvDockerSnapshot:
+    env_file = project_dir / ".env"
+    env_content = (
+        env_file.read_text(encoding="utf-8", errors="replace") if env_file.is_file() else None
+    )
+
+    env_example_content: Optional[str] = None
+    env_example_name = ".env.example"
+    for cand_name in (".env.example", ".env.template", ".env.sample"):
+        cand_path = project_dir / cand_name
+        if cand_path.is_file():
+            env_example_content = cand_path.read_text(encoding="utf-8", errors="replace")
+            env_example_name = cand_name
+            break
+
+    compose_files: Dict[str, str] = {}
+    for comp_name in (
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+    ):
+        comp_path = project_dir / comp_name
+        if comp_path.is_file():
+            compose_files[comp_name] = comp_path.read_text(encoding="utf-8", errors="replace")
+
+    dockerfiles: Dict[str, str] = {}
+    for item in sorted(project_dir.iterdir()):
+        if item.is_file() and (item.name == "Dockerfile" or item.name.startswith("Dockerfile.")):
+            dockerfiles[item.name] = item.read_text(encoding="utf-8", errors="replace")
+
+    dockerignore_file = project_dir / ".dockerignore"
+    dockerignore_content = (
+        dockerignore_file.read_text(encoding="utf-8", errors="replace")
+        if dockerignore_file.is_file()
+        else None
+    )
+
+    return EnvDockerSnapshot(
+        project_name=project_dir.name,
+        project_path=str(project_dir),
+        env_content=env_content,
+        env_example_content=env_example_content,
+        env_example_name=env_example_name,
+        compose_files=compose_files,
+        dockerfiles=dockerfiles,
+        dockerignore_content=dockerignore_content,
+    )
 
 
 class QaTools:
@@ -98,159 +187,104 @@ class QaTools:
 
         return headers, extra_secrets
 
-    def run_endpoint_test(
-        self,
-        url: str,
-        method: str = "GET",
-        expected_status: int = 200,
-        payload: Optional[Any] = None,
-        headers: Optional[Dict[str, str]] = None,
-        query_params: Optional[Dict[str, str]] = None,
-        expected_json_keys: Union[str, Sequence[str], None] = None,
-        expected_body_contains: Optional[str] = None,
-        max_response_time_ms: Optional[float] = None,
-        auth_env_var: Optional[str] = None,
-        auth_scheme: str = "Bearer",
-        auth_header: str = "Authorization",
-        timeout_seconds: float = 10.0,
-        allow_private_network: bool = True,
-        name: str = "",
-    ) -> EndpointTestResult:
-        method_norm = (method or "GET").strip().upper()
+    def run_endpoint_test(self, req: EndpointTestInput) -> EndpointTestResult:
+        method_norm = (req.method or "GET").strip().upper()
         try:
             method_enum = HttpMethod(method_norm)
         except ValueError as exc:
             allowed = ", ".join(m.value for m in HttpMethod)
             raise ConfigError(
-                f"Unsupported HTTP method '{method}'. Allowed methods: {allowed}."
+                f"Unsupported HTTP method '{req.method}'. Allowed methods: {allowed}."
             ) from exc
 
-        validated_url = validate_probe_url(url, allow_private_network=allow_private_network)
-        clean_auth_env = auth_env_var.strip() if auth_env_var and auth_env_var.strip() else None
+        validated_url = validate_probe_url(
+            req.url, allow_private_network=req.allow_private_network
+        )
+        clean_auth_env = (
+            req.auth_env_var.strip() if req.auth_env_var and req.auth_env_var.strip() else None
+        )
         clean_body_contains = (
-            expected_body_contains
-            if expected_body_contains and expected_body_contains != ""
+            req.expected_body_contains
+            if req.expected_body_contains and req.expected_body_contains != ""
             else None
         )
 
         spec = EndpointRequestSpec(
-            name=name.strip(),
+            name=req.name.strip(),
             url=validated_url,
             method=method_enum,
-            headers=headers or {},
-            query_params={str(k): str(v) for k, v in (query_params or {}).items()},
-            json_payload=payload,
+            headers=req.headers or {},
+            query_params={str(k): str(v) for k, v in (req.query_params or {}).items()},
+            json_payload=req.payload,
             auth_env_var=clean_auth_env,
-            auth_scheme=auth_scheme,
-            auth_header=auth_header,
-            expected_status=expected_status,
-            max_response_time_ms=max_response_time_ms,
-            expected_json_keys=_parse_expected_keys(expected_json_keys),
+            auth_scheme=req.auth_scheme,
+            auth_header=req.auth_header,
+            expected_status=req.expected_status,
+            max_response_time_ms=req.max_response_time_ms,
+            expected_json_keys=_parse_expected_keys(req.expected_json_keys),
             expected_body_contains=clean_body_contains,
-            timeout_seconds=timeout_seconds,
-            allow_private_network=allow_private_network,
+            timeout_seconds=req.timeout_seconds,
+            allow_private_network=req.allow_private_network,
         )
 
         resolved_headers, extra_secrets = self._build_headers_and_secrets(spec)
         raw_response = self.http_probe.send(spec, resolved_headers=resolved_headers)
         return evaluate_endpoint_response(
-            spec=spec,
-            raw=raw_response,
-            extra_secrets=extra_secrets,
+            spec=spec, raw=raw_response, extra_secrets=extra_secrets
         )
 
-    def test_endpoint(
-        self,
-        url: str,
-        method: str = "GET",
-        expected_status: int = 200,
-        payload: Optional[Any] = None,
-        headers: Optional[Dict[str, str]] = None,
-        query_params: Optional[Dict[str, str]] = None,
-        expected_json_keys: str = "",
-        expected_body_contains: str = "",
-        max_response_time_ms: Optional[float] = None,
-        auth_env_var: str = "",
-        auth_scheme: str = "Bearer",
-        auth_header: str = "Authorization",
-        timeout_seconds: float = 10.0,
-        allow_private_network: bool = True,
-    ) -> str:
+    def test_endpoint(self, req: EndpointTestInput) -> str:
         try:
-            result = self.run_endpoint_test(
-                url=url,
-                method=method,
-                expected_status=expected_status,
-                payload=payload,
-                headers=headers,
-                query_params=query_params,
-                expected_json_keys=expected_json_keys,
-                expected_body_contains=expected_body_contains or None,
-                max_response_time_ms=max_response_time_ms,
-                auth_env_var=auth_env_var or None,
-                auth_scheme=auth_scheme,
-                auth_header=auth_header,
-                timeout_seconds=timeout_seconds,
-                allow_private_network=allow_private_network,
-            )
-            return render_endpoint_test_result(result)
+            return render_endpoint_test_result(self.run_endpoint_test(req))
         except (DevAssistantError, ValueError) as exc:
             return f"Error: {exc}"
 
-    def run_suite(
-        self,
-        endpoints: Sequence[Mapping[str, Any]],
-        base_url: str = "",
-        suite_name: str = "API QA Suite",
-        auth_env_var: str = "",
-        auth_scheme: str = "Bearer",
-        auth_header: str = "Authorization",
-        timeout_seconds: float = 10.0,
-        allow_private_network: bool = True,
-    ) -> ApiSuiteReport:
-        if not endpoints:
+    def run_suite(self, suite: ApiSuiteInput) -> ApiSuiteReport:
+        if not suite.endpoints:
             raise ConfigError("Endpoint suite cannot be empty.")
-        if len(endpoints) > MAX_SUITE_ENDPOINTS:
+        if len(suite.endpoints) > MAX_SUITE_ENDPOINTS:
             raise ConfigError(
-                f"Suite exceeds maximum of {MAX_SUITE_ENDPOINTS} endpoints per run ({len(endpoints)} given)."
+                f"Suite exceeds maximum of {MAX_SUITE_ENDPOINTS} endpoints per run ({len(suite.endpoints)} given)."
             )
 
         results: List[EndpointTestResult] = []
-        for idx, item in enumerate(endpoints, start=1):
+        for idx, item in enumerate(suite.endpoints, start=1):
             raw_url = str(item.get("url") or item.get("path") or "").strip()
-            full_url = _join_base_and_path(base_url, raw_url)
+            full_url = _join_base_and_path(suite.base_url, raw_url)
             method_str = str(item.get("method", "GET")).strip().upper()
             case_name = str(item.get("name") or f"#{idx} {method_str} {raw_url or full_url}")
             skip_auth = bool(item.get("skip_auth", False))
             item_auth_env = (
                 None
                 if skip_auth
-                else str(item.get("auth_env_var") or auth_env_var or "").strip() or None
+                else str(item.get("auth_env_var") or suite.auth_env_var or "").strip() or None
             )
 
             try:
                 res = self.run_endpoint_test(
-                    url=full_url,
-                    method=method_str,
-                    expected_status=int(item.get("expected_status", 200)),
-                    payload=item.get("payload"),
-                    headers=item.get("headers"),
-                    query_params=item.get("query_params"),
-                    expected_json_keys=item.get("expected_json_keys"),
-                    expected_body_contains=item.get("expected_body_contains"),
-                    max_response_time_ms=(
-                        float(item["max_response_time_ms"])
-                        if item.get("max_response_time_ms") is not None
-                        else None
-                    ),
-                    auth_env_var=item_auth_env,
-                    auth_scheme=str(item.get("auth_scheme", auth_scheme)),
-                    auth_header=str(item.get("auth_header", auth_header)),
-                    timeout_seconds=float(item.get("timeout_seconds", timeout_seconds)),
-                    allow_private_network=bool(
-                        item.get("allow_private_network", allow_private_network)
-                    ),
-                    name=case_name,
+                    EndpointTestInput(
+                        url=full_url,
+                        method=method_str,
+                        expected_status=int(item.get("expected_status", 200)),
+                        payload=item.get("payload"),
+                        headers=item.get("headers"),
+                        query_params=item.get("query_params"),
+                        expected_json_keys=item.get("expected_json_keys"),
+                        expected_body_contains=item.get("expected_body_contains"),
+                        max_response_time_ms=(
+                            float(item["max_response_time_ms"])
+                            if item.get("max_response_time_ms") is not None
+                            else None
+                        ),
+                        auth_env_var=item_auth_env,
+                        auth_scheme=str(item.get("auth_scheme", suite.auth_scheme)),
+                        auth_header=str(item.get("auth_header", suite.auth_header)),
+                        timeout_seconds=float(item.get("timeout_seconds", suite.timeout_seconds)),
+                        allow_private_network=bool(
+                            item.get("allow_private_network", suite.allow_private_network)
+                        ),
+                        name=case_name,
+                    )
                 )
             except (DevAssistantError, ValueError) as exc:
                 safe_method = (
@@ -278,34 +312,14 @@ class QaTools:
             results.append(res)
 
         return ApiSuiteReport(
-            suite_name=suite_name.strip() or "API QA Suite",
-            base_url=base_url.strip() or None,
+            suite_name=suite.suite_name.strip() or "API QA Suite",
+            base_url=suite.base_url.strip() or None,
             results=results,
         )
 
-    def test_endpoint_suite(
-        self,
-        endpoints: Sequence[Mapping[str, Any]],
-        base_url: str = "",
-        suite_name: str = "API QA Suite",
-        auth_env_var: str = "",
-        auth_scheme: str = "Bearer",
-        auth_header: str = "Authorization",
-        timeout_seconds: float = 10.0,
-        allow_private_network: bool = True,
-    ) -> str:
+    def test_endpoint_suite(self, suite: ApiSuiteInput) -> str:
         try:
-            report = self.run_suite(
-                endpoints=endpoints,
-                base_url=base_url,
-                suite_name=suite_name,
-                auth_env_var=auth_env_var,
-                auth_scheme=auth_scheme,
-                auth_header=auth_header,
-                timeout_seconds=timeout_seconds,
-                allow_private_network=allow_private_network,
-            )
-            return render_api_suite_report(report)
+            return render_api_suite_report(self.run_suite(suite))
         except (DevAssistantError, ValueError) as exc:
             return f"Error: {exc}"
 
@@ -322,65 +336,13 @@ class QaTools:
 
     def run_env_docker_audit(self, project_name_or_path: str) -> EnvDockerAuditReport:
         project_dir = self._resolve_project_dir(project_name_or_path)
-
-        env_file = project_dir / ".env"
-        env_content = (
-            env_file.read_text(encoding="utf-8", errors="replace")
-            if env_file.is_file()
-            else None
-        )
-
-        env_example_content: Optional[str] = None
-        env_example_name = ".env.example"
-        for cand_name in (".env.example", ".env.template", ".env.sample"):
-            cand_path = project_dir / cand_name
-            if cand_path.is_file():
-                env_example_content = cand_path.read_text(encoding="utf-8", errors="replace")
-                env_example_name = cand_name
-                break
-
-        compose_files: Dict[str, str] = {}
-        for comp_name in (
-            "docker-compose.yml",
-            "docker-compose.yaml",
-            "compose.yml",
-            "compose.yaml",
-        ):
-            comp_path = project_dir / comp_name
-            if comp_path.is_file():
-                compose_files[comp_name] = comp_path.read_text(
-                    encoding="utf-8", errors="replace"
-                )
-
-        dockerfiles: Dict[str, str] = {}
-        for item in sorted(project_dir.iterdir()):
-            if item.is_file() and (
-                item.name == "Dockerfile" or item.name.startswith("Dockerfile.")
-            ):
-                dockerfiles[item.name] = item.read_text(encoding="utf-8", errors="replace")
-
-        dockerignore_file = project_dir / ".dockerignore"
-        dockerignore_content = (
-            dockerignore_file.read_text(encoding="utf-8", errors="replace")
-            if dockerignore_file.is_file()
-            else None
-        )
-
-        return audit_project_env_and_docker(
-            project_name=project_dir.name,
-            project_path=str(project_dir),
-            env_content=env_content,
-            env_example_content=env_example_content,
-            env_example_name=env_example_name,
-            compose_files=compose_files,
-            dockerfiles=dockerfiles,
-            dockerignore_content=dockerignore_content,
-        )
+        return audit_project_env_and_docker(_load_env_docker_snapshot(project_dir))
 
     def audit_env_and_docker(self, project_name_or_path: str) -> str:
         try:
-            report = self.run_env_docker_audit(project_name_or_path)
-            return render_env_docker_audit_report(report)
+            return render_env_docker_audit_report(
+                self.run_env_docker_audit(project_name_or_path)
+            )
         except (DevAssistantError, FileNotFoundError, ValueError, OSError) as exc:
             return f"Error: {exc}"
 
@@ -392,12 +354,11 @@ class QaTools:
         project_dir = self._resolve_project_dir(project_name_or_path)
         return self.runtime_runner.inspect_docker_compose(project_dir, tail_logs=tail_logs)
 
-    def inspect_docker_stack(
-        self, project_name_or_path: str, tail_logs: int = 30
-    ) -> str:
+    def inspect_docker_stack(self, project_name_or_path: str, tail_logs: int = 30) -> str:
         try:
-            report = self.run_docker_stack_inspection(project_name_or_path, tail_logs=tail_logs)
-            return render_docker_stack_report(report)
+            return render_docker_stack_report(
+                self.run_docker_stack_inspection(project_name_or_path, tail_logs=tail_logs)
+            )
         except (DevAssistantError, FileNotFoundError, ValueError, OSError) as exc:
             return f"Error: {exc}"
 
@@ -426,14 +387,13 @@ class QaTools:
         timeout_seconds: float = 60.0,
     ) -> str:
         try:
-            report = self.run_tests(
-                project_name_or_path,
-                target_subpath=target_subpath or None,
-                keyword=keyword or None,
-                timeout_seconds=timeout_seconds,
+            return render_test_run_report(
+                self.run_tests(
+                    project_name_or_path,
+                    target_subpath=target_subpath or None,
+                    keyword=keyword or None,
+                    timeout_seconds=timeout_seconds,
+                )
             )
-            return render_test_run_report(report)
         except (DevAssistantError, FileNotFoundError, ValueError, OSError) as exc:
             return f"Error: {exc}"
-
-

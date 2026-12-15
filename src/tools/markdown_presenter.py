@@ -98,22 +98,45 @@ def render_project_detail(detail: ProjectDetail) -> str:
     return "\n".join(lines)
 
 
+def _render_violation_group(
+    title: str, violations: List, start_index: int = 1
+) -> List[str]:
+    if not violations:
+        return []
+    lines = [title]
+    for idx, v in enumerate(violations, start=start_index):
+        entry = (
+            f"{idx}. **`{v.file_path}:{v.line_number}`** — `[{v.severity.value}]` (`{v.rule_id}`)\n"
+            f"   - **Sentencia:** `{v.offending_statement}`\n"
+            f"   - **Regla vulnerada:** {v.rule_broken}"
+        )
+        if v.recommendation:
+            entry += f"\n   - **Recomendación:** {v.recommendation}"
+        lines.append(entry)
+    lines.append("")
+    return lines
+
+
 def render_audit_report(report: ArchitectureAuditReport) -> str:
     arch_str = ", ".join(a.value for a in report.detected_architectures)
-    err_count = sum(1 for v in report.violations if v.severity == Severity.ERROR)
-    warn_count = sum(1 for v in report.violations if v.severity == Severity.WARNING)
+    errors = [v for v in report.violations if v.severity == Severity.ERROR]
+    warnings = [v for v in report.violations if v.severity == Severity.WARNING]
+    infos = [v for v in report.violations if v.severity == Severity.INFO]
 
-    if report.is_compliant and warn_count == 0:
+    if report.is_compliant and not warnings:
         status_badge = "✅ 100% COMPLIANT (Sin violaciones detectadas)"
     elif report.is_compliant:
-        status_badge = f"✅ COMPLIANT CON ADVERTENCIAS ({warn_count} warnings)"
+        status_badge = f"✅ COMPLIANT CON DEUDA TÉCNICA ({len(warnings)} warnings)"
     else:
-        status_badge = f"❌ {err_count} VIOLACIONES DETECTADAS ({warn_count} warnings)"
+        status_badge = (
+            f"❌ {len(errors)} VIOLACIONES DETECTADAS ({len(warnings)} warnings)"
+        )
 
     lines = [
-        f"# 🛡️ Auditoría de Límites Arquitectónicos: `{report.project_name}`",
+        f"# 🛡️ Auditoría de Arquitectura y SOLID/POO: `{report.project_name}`",
         "",
         f"- **Estado:** {status_badge}",
+        f"- **Resumen de Severidad:** `{len(errors)}` ERROR bloqueante(s) | `{len(warnings)}` WARNING de deuda técnica | `{len(infos)}` INFO",
         f"- **Preset / Reglas:** `{report.preset_used}`",
         f"- **Patrones Auditados:** `{arch_str}`",
         f"- **Archivos Escaneados:** {report.files_scanned}",
@@ -122,18 +145,27 @@ def render_audit_report(report: ArchitectureAuditReport) -> str:
 
     if not report.violations:
         lines.append(
-            "🎉 **Excelente:** Ningún archivo vulnera las reglas de capas, dependencias externas ni ciclos."
+            "🎉 **Excelente:** Ningún archivo vulnera las reglas de capas, dependencias externas, ciclos ni guardrails SOLID/POO."
         )
     else:
-        lines.append("## 🚨 Detalle de Violaciones y Hallazgos:")
-        for idx, v in enumerate(report.violations, start=1):
-            lines.append(
-                f"{idx}. **`{v.file_path}` (Línea {v.line_number})** — `[{v.severity.value}]` (`{v.rule_id}`)\n"
-                f"   - **Sentencia:** `{v.offending_statement}`\n"
-                f"   - **Regla vulnerada:** {v.rule_broken}"
+        lines.extend(
+            _render_violation_group(
+                f"## ❌ Errores Bloqueantes (`ERROR` — {len(errors)})", errors
             )
+        )
+        lines.extend(
+            _render_violation_group(
+                f"## ⚠️ Advertencias de Deuda Técnica (`WARNING` — {len(warnings)})",
+                warnings,
+            )
+        )
+        lines.extend(
+            _render_violation_group(
+                f"## ℹ️ Notas Informativas (`INFO` — {len(infos)})", infos
+            )
+        )
 
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip()
 
 
 def render_blueprint_plan(plan: BlueprintPlan) -> str:
